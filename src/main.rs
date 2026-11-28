@@ -1,6 +1,7 @@
 mod consts;
 mod display;
 mod git;
+mod input;
 mod platform;
 mod state;
 mod updater;
@@ -112,9 +113,11 @@ fn main() {
     let display = Arc::new(Display::new(states.clone(), use_tui, term_h));
     display.start();
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop_ticker = Arc::new(AtomicBool::new(false));
+    let quit = Arc::new(AtomicBool::new(false));
+    input::spawn(display.clone(), quit.clone());
     {
-        let stop_t = stop.clone();
+        let stop_t = stop_ticker.clone();
         let display_t = display.clone();
         thread::spawn(move || {
             while !stop_t.load(Ordering::Relaxed) {
@@ -161,8 +164,14 @@ fn main() {
         let _ = h.join();
     }
 
-    stop.store(true, Ordering::Relaxed);
+    stop_ticker.store(true, Ordering::Relaxed);
+    if use_tui {
+        while !quit.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
     display.finalize();
+    input::restore_input();
 
     let elapsed = t0.elapsed().as_secs_f64();
     let mut updated = 0usize;
@@ -192,5 +201,7 @@ fn main() {
             println!("  {name}: {err}");
         }
     }
-    wait_enter("\nНажмите Enter для выхода...");
+    if !use_tui {
+        wait_enter("\nНажмите Enter для выхода...");
+    }
 }

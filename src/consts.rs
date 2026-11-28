@@ -24,8 +24,6 @@ pub const RED: &str = "\x1b[31m";
 pub const CYAN: &str = "\x1b[36m";
 pub const DIM: &str = "\x1b[90m";
 pub const CLEAR_EOL: &str = "\x1b[K";
-pub const CLEAR_SCREEN: &str = "\x1b[2J";
-pub const HOME: &str = "\x1b[H";
 pub const HIDE_CURSOR: &str = "\x1b[?25l";
 pub const SHOW_CURSOR: &str = "\x1b[?25h";
 

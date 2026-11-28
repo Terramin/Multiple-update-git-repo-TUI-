@@ -127,6 +127,7 @@ mod imp {
             unsafe {
                 c_write(1, msg.as_ptr(), msg.len());
             }
+            crate::input::restore_input();
             std::process::exit(130);
         }
         unsafe {

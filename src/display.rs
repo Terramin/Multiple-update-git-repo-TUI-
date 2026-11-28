@@ -3,21 +3,34 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::consts::{
-    cursor_down, cursor_up, out, BAR_WIDTH, BOLD, CYAN, CLEAR_EOL, CLEAR_SCREEN, DIM, GREEN,
-    HOME, HIDE_CURSOR, NAME_WIDTH, RED, RESET, SHOW_CURSOR, SPINNER, TAIL_WIDTH,
+    cursor_down, cursor_up, out, BAR_WIDTH, BOLD, CYAN, CLEAR_EOL, DIM, GREEN, HIDE_CURSOR,
+    NAME_WIDTH, RED, RESET, SHOW_CURSOR, SPINNER, TAIL_WIDTH,
 };
 use crate::state::{RepoState, SharedState, Status};
 
 const REDRAW_INTERVAL: Duration = Duration::from_millis(50);
 
+pub enum Action {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Auto,
+}
+
 pub struct DisplayInner {
     rendered_order: Vec<usize>,
     rendered_lines: Vec<String>,
     rendered_header: String,
+    rendered_footer: String,
     pub pending: HashSet<usize>,
     last_render: Option<Instant>,
     pub bars_drawn: bool,
     cursor_hidden: bool,
+    manual: bool,
+    scroll: usize,
 }
 
 pub struct Display {
@@ -25,12 +38,14 @@ pub struct Display {
     pub use_tui: bool,
     pub inner: Mutex<DisplayInner>,
     num_bars: usize,
-    full_repaint: bool,
+    view_height: usize,
+    max_scroll: usize,
 }
 
 impl Display {
     pub fn new(states: Vec<SharedState>, use_tui: bool, term_h: usize) -> Self {
         let num_bars = states.len();
+        let view_height = term_h.saturating_sub(3).max(1);
         Self {
             states,
             use_tui,
@@ -38,13 +53,17 @@ impl Display {
                 rendered_order: Vec::new(),
                 rendered_lines: Vec::new(),
                 rendered_header: String::new(),
+                rendered_footer: String::new(),
                 pending: HashSet::new(),
                 last_render: None,
                 bars_drawn: false,
                 cursor_hidden: false,
+                manual: false,
+                scroll: 0,
             }),
             num_bars,
-            full_repaint: num_bars + 1 >= term_h,
+            max_scroll: num_bars.saturating_sub(view_height),
+            view_height,
         }
     }
 
@@ -130,8 +149,65 @@ impl Display {
         )
     }
 
-    fn visible_indices(&self) -> Vec<usize> {
-        (0..self.num_bars).collect()
+    fn finished(&self) -> bool {
+        self.states.iter().all(|st| {
+            matches!(
+                st.lock().unwrap().status,
+                Status::Done | Status::Error
+            )
+        })
+    }
+
+    fn footer_line(&self, d: &DisplayInner) -> String {
+        let done = self.finished();
+        if done {
+            if d.manual {
+                let start = d.scroll.min(self.max_scroll);
+                let end = (start + self.view_height).min(self.num_bars);
+                format!(
+                    "{DIM}view {}-{}/{} | q: exit{RESET}",
+                    start + 1,
+                    end,
+                    self.num_bars
+                )
+            } else {
+                format!("{DIM}q: exit | ^v/PgUp/PgDn/Home/End{RESET}")
+            }
+        } else if d.manual {
+            let start = d.scroll.min(self.max_scroll);
+            let end = (start + self.view_height).min(self.num_bars);
+            format!(
+                "{DIM}view {}-{}/{} | a: auto{RESET}",
+                start + 1,
+                end,
+                self.num_bars
+            )
+        } else {
+            format!("{DIM}^v/PgUp/PgDn/Home/End: scroll | a: manual{RESET}")
+        }
+    }
+
+    fn visible_indices(&self, d: &DisplayInner) -> Vec<usize> {
+        if d.manual && self.max_scroll > 0 {
+            let start = d.scroll.min(self.max_scroll);
+            return (start..(start + self.view_height).min(self.num_bars)).collect();
+        }
+        if self.view_height >= self.num_bars {
+            return (0..self.num_bars).collect();
+        }
+        let mut v: Vec<(u8, usize)> = self
+            .states
+            .iter()
+            .map(|st| {
+                let s = st.lock().unwrap();
+                (s.status.priority(), s.idx)
+            })
+            .collect();
+        v.sort_unstable();
+        v.into_iter()
+            .take(self.view_height)
+            .map(|(_, i)| i)
+            .collect()
     }
 
     fn lines_for(&self, order: &[usize]) -> Vec<String> {
@@ -146,57 +222,51 @@ impl Display {
 
     fn write_initial(&self, d: &mut DisplayInner) {
         let header = self.header_line();
-        let order = self.visible_indices();
+        let order = self.visible_indices(d);
         let lines = self.lines_for(&order);
+        let footer = self.footer_line(d);
         let mut buf = String::new();
-        if self.full_repaint {
-            buf.push_str(CLEAR_SCREEN);
-            buf.push_str(HOME);
-        }
         buf.push_str(&header);
         buf.push('\n');
         for ln in &lines {
             buf.push_str(ln);
             buf.push('\n');
         }
+        buf.push_str(&footer);
+        buf.push('\n');
         out(&buf);
         d.rendered_order = order;
         d.rendered_lines = lines;
         d.rendered_header = header;
+        d.rendered_footer = footer;
         d.bars_drawn = true;
         d.pending.clear();
     }
 
     fn redraw_full(&self, d: &mut DisplayInner) {
         let header = self.header_line();
-        let new_order = self.visible_indices();
+        let new_order = self.visible_indices(d);
         let lines = self.lines_for(&new_order);
+        let footer = self.footer_line(d);
+        let up = d.rendered_order.len() + 2;
         let mut buf = String::new();
-        if self.full_repaint {
-            buf.push_str(CLEAR_SCREEN);
-            buf.push_str(HOME);
-            buf.push_str(&header);
-            buf.push('\n');
-            for ln in &lines {
-                buf.push_str(ln);
-                buf.push('\n');
-            }
-        } else {
-            let up = d.rendered_order.len() + 1;
-            buf.push_str(&cursor_up(up));
+        buf.push_str(&cursor_up(up));
+        buf.push_str(CLEAR_EOL);
+        buf.push_str(&header);
+        buf.push('\n');
+        for ln in &lines {
             buf.push_str(CLEAR_EOL);
-            buf.push_str(&header);
+            buf.push_str(ln);
             buf.push('\n');
-            for ln in &lines {
-                buf.push_str(CLEAR_EOL);
-                buf.push_str(ln);
-                buf.push('\n');
-            }
         }
+        buf.push_str(CLEAR_EOL);
+        buf.push_str(&footer);
+        buf.push('\n');
         out(&buf);
         d.rendered_order = new_order;
         d.rendered_lines = lines;
         d.rendered_header = header;
+        d.rendered_footer = footer;
         d.pending.clear();
     }
 
@@ -220,14 +290,8 @@ impl Display {
         if !d.bars_drawn {
             return;
         }
-        if self.full_repaint {
-            if !d.pending.is_empty() || self.header_line() != d.rendered_header {
-                self.redraw_full(d);
-            }
-            return;
-        }
-        let new_order = self.visible_indices();
-        if new_order != d.rendered_order {
+        let new_order = self.visible_indices(d);
+        if new_order != d.rendered_order || self.footer_line(d) != d.rendered_footer {
             self.redraw_full(d);
             return;
         }
@@ -253,7 +317,7 @@ impl Display {
             if !updates.is_empty() {
                 let mut buf = String::new();
                 for (row, line) in updates {
-                    let up = n - row;
+                    let up = n - row + 1;
                     buf.push_str(&cursor_up(up));
                     buf.push_str(CLEAR_EOL);
                     buf.push_str(&line);
@@ -290,6 +354,56 @@ impl Display {
             return;
         }
         d.last_render = Some(now);
+        self.render_locked(&mut d);
+    }
+
+    fn enter_manual(&self, d: &mut DisplayInner) -> usize {
+        if d.manual {
+            d.scroll
+        } else {
+            d.manual = true;
+            d.rendered_order.first().copied().unwrap_or(0)
+        }
+    }
+
+    pub fn apply(&self, action: Action) {
+        if !self.use_tui {
+            return;
+        }
+        let mut d = self.inner.lock().unwrap();
+        if self.max_scroll == 0 && !matches!(action, Action::Auto) {
+            return;
+        }
+        match action {
+            Action::Auto => {
+                d.manual = false;
+                d.scroll = 0;
+            }
+            Action::Up => {
+                let s = self.enter_manual(&mut d);
+                d.scroll = s.saturating_sub(1).min(self.max_scroll);
+            }
+            Action::Down => {
+                let s = self.enter_manual(&mut d);
+                d.scroll = s.saturating_add(1).min(self.max_scroll);
+            }
+            Action::PageUp => {
+                let s = self.enter_manual(&mut d);
+                d.scroll = s.saturating_sub(self.view_height).min(self.max_scroll);
+            }
+            Action::PageDown => {
+                let s = self.enter_manual(&mut d);
+                d.scroll = s.saturating_add(self.view_height).min(self.max_scroll);
+            }
+            Action::Home => {
+                self.enter_manual(&mut d);
+                d.scroll = 0;
+            }
+            Action::End => {
+                self.enter_manual(&mut d);
+                d.scroll = self.max_scroll;
+            }
+        }
         self.render_locked(&mut d);
     }
 
