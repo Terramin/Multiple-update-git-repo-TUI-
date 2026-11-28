@@ -9,17 +9,6 @@ pub enum Status {
     Error,
 }
 
-impl Status {
-    pub fn priority(self) -> u8 {
-        match self {
-            Status::Running => 0,
-            Status::Error => 1,
-            Status::Waiting => 2,
-            Status::Done => 3,
-        }
-    }
-}
-
 pub struct RepoState {
     pub idx: usize,
     pub path: PathBuf,

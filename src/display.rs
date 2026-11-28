@@ -3,8 +3,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::consts::{
-    cursor_down, cursor_up, out, BAR_WIDTH, BOLD, CYAN, CLEAR_EOL, DIM, GREEN, HIDE_CURSOR,
-    NAME_WIDTH, RED, RESET, SHOW_CURSOR, SPINNER, TAIL_WIDTH,
+    cursor_down, cursor_up, out, BAR_WIDTH, BOLD, CYAN, CLEAR_EOL, CLEAR_SCREEN, DIM, GREEN,
+    HOME, HIDE_CURSOR, NAME_WIDTH, RED, RESET, SHOW_CURSOR, SPINNER, TAIL_WIDTH,
 };
 use crate::state::{RepoState, SharedState, Status};
 
@@ -25,7 +25,7 @@ pub struct Display {
     pub use_tui: bool,
     pub inner: Mutex<DisplayInner>,
     num_bars: usize,
-    view_height: usize,
+    full_repaint: bool,
 }
 
 impl Display {
@@ -44,7 +44,7 @@ impl Display {
                 cursor_hidden: false,
             }),
             num_bars,
-            view_height: term_h.saturating_sub(2).max(1),
+            full_repaint: num_bars + 1 >= term_h,
         }
     }
 
@@ -131,22 +131,7 @@ impl Display {
     }
 
     fn visible_indices(&self) -> Vec<usize> {
-        if self.view_height >= self.num_bars {
-            return (0..self.num_bars).collect();
-        }
-        let mut v: Vec<(u8, usize)> = self
-            .states
-            .iter()
-            .map(|st| {
-                let s = st.lock().unwrap();
-                (s.status.priority(), s.idx)
-            })
-            .collect();
-        v.sort_unstable();
-        v.into_iter()
-            .take(self.view_height)
-            .map(|(_, i)| i)
-            .collect()
+        (0..self.num_bars).collect()
     }
 
     fn lines_for(&self, order: &[usize]) -> Vec<String> {
@@ -164,6 +149,10 @@ impl Display {
         let order = self.visible_indices();
         let lines = self.lines_for(&order);
         let mut buf = String::new();
+        if self.full_repaint {
+            buf.push_str(CLEAR_SCREEN);
+            buf.push_str(HOME);
+        }
         buf.push_str(&header);
         buf.push('\n');
         for ln in &lines {
@@ -182,16 +171,27 @@ impl Display {
         let header = self.header_line();
         let new_order = self.visible_indices();
         let lines = self.lines_for(&new_order);
-        let up = d.rendered_order.len() + 1;
         let mut buf = String::new();
-        buf.push_str(&cursor_up(up));
-        buf.push_str(CLEAR_EOL);
-        buf.push_str(&header);
-        buf.push('\n');
-        for ln in &lines {
-            buf.push_str(CLEAR_EOL);
-            buf.push_str(ln);
+        if self.full_repaint {
+            buf.push_str(CLEAR_SCREEN);
+            buf.push_str(HOME);
+            buf.push_str(&header);
             buf.push('\n');
+            for ln in &lines {
+                buf.push_str(ln);
+                buf.push('\n');
+            }
+        } else {
+            let up = d.rendered_order.len() + 1;
+            buf.push_str(&cursor_up(up));
+            buf.push_str(CLEAR_EOL);
+            buf.push_str(&header);
+            buf.push('\n');
+            for ln in &lines {
+                buf.push_str(CLEAR_EOL);
+                buf.push_str(ln);
+                buf.push('\n');
+            }
         }
         out(&buf);
         d.rendered_order = new_order;
@@ -218,6 +218,12 @@ impl Display {
 
     pub fn render_locked(&self, d: &mut DisplayInner) {
         if !d.bars_drawn {
+            return;
+        }
+        if self.full_repaint {
+            if !d.pending.is_empty() || self.header_line() != d.rendered_header {
+                self.redraw_full(d);
+            }
             return;
         }
         let new_order = self.visible_indices();
